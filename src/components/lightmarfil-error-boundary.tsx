@@ -12,7 +12,7 @@ type State = {
   retryKey: number;
 };
 
-/** Evita que un fallo del editor SVG tumbe todo el panel admin. */
+/** Evita que un fallo deje la página en blanco. */
 export class LightMarfilErrorBoundary extends Component<Props, State> {
   state: State = { error: null, retryKey: 0 };
 
@@ -27,17 +27,15 @@ export class LightMarfilErrorBoundary extends Component<Props, State> {
   render() {
     if (this.state.error) {
       return (
-        <div className="rounded-sm border border-red-300 bg-red-50 p-5 text-sm text-red-950">
-          <p className="font-display text-xl text-red-900">
-            LightMarfil ha fallado
+        <div role="alert" className="rounded-xl border-2 border-red-300 bg-red-50 p-6 text-lg text-red-950">
+          <p className="font-display text-2xl font-semibold text-red-900">Algo no ha ido bien</p>
+          <p className="mt-2">
+            La página se ha atascado. Tu foto no se ha perdido: está guardada en este ordenador.
           </p>
-          <p className="mt-2 text-red-900/80">
-            {this.state.error.message || "Error inesperado en el editor SVG."}
-          </p>
-          <div className="mt-4 flex flex-wrap gap-2">
+          <div className="mt-5 flex flex-wrap gap-3">
             <button
               type="button"
-              className="min-h-11 rounded-sm bg-wood-deep px-4 py-2 text-paper"
+              className="min-h-14 rounded-xl bg-ink px-6 text-lg font-semibold text-paper"
               onClick={() =>
                 this.setState((s) => ({
                   error: null,
@@ -45,20 +43,20 @@ export class LightMarfilErrorBoundary extends Component<Props, State> {
                 }))
               }
             >
-              Reintentar
+              Intentarlo otra vez
             </button>
-            <a
-              href="/admin/pedidos"
-              className="inline-flex min-h-11 items-center rounded-sm border border-line px-4 py-2"
+            <button
+              type="button"
+              className="min-h-14 rounded-xl border-2 border-ink/30 bg-paper px-6 text-lg font-semibold"
+              onClick={() => window.location.reload()}
             >
-              Volver a pedidos
-            </a>
+              Volver a empezar
+            </button>
           </div>
         </div>
       );
     }
-    return (
-      <div key={this.state.retryKey}>{this.props.children}</div>
-    );
+
+    return <div key={this.state.retryKey}>{this.props.children}</div>;
   }
 }

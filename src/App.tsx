@@ -1,56 +1,36 @@
-import { LightMarfilApp } from "@/components/lightmarfil-app";
 import { LightMarfilErrorBoundary } from "@/components/lightmarfil-error-boundary";
-import {
-  LASER_MODES,
-  defaultLaserParams,
-  type LightMarfilModeDefaults,
-} from "@/lib/laser-params";
-import { LASER_PRESETS } from "@/lib/presets";
+import { Wizard } from "@/components/wizard/wizard";
 
-const modeDefaults = Object.fromEntries(
-  LASER_MODES.map((mode) => {
-    const p = defaultLaserParams(mode, LASER_PRESETS);
-    return [
-      mode,
-      {
-        sizeMm: p.sizeMm,
-        speedMmS: p.speedMmS,
-        powerPercent: p.powerPercent,
-        passes: p.passes,
-        material: p.material,
-        bitmapMode: p.bitmapMode,
-        linesPerCm: p.linesPerCm,
-        greyscale: p.greyscale,
-        invert: p.invert,
-        bidirectional: p.bidirectional,
-        contrast: p.contrast,
-        brightness: p.brightness,
-        notes: p.notes,
-      },
-    ];
-  }),
-) as LightMarfilModeDefaults;
+const SOURCE_URL = "https://github.com/alkalo/LightMarfil";
 
 export function App() {
   return (
-    <div className="grain min-h-screen text-ink">
-      <header className="border-b border-line px-4 py-3 sm:px-6">
-        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-          <h1 className="font-display text-3xl font-semibold text-ink">LightMarfil</h1>
-          <p className="text-sm text-ink-soft">El Rincón de Marfil · xTool S1</p>
+    <div className="grain flex min-h-screen flex-col text-ink">
+      <header className="lm-no-print border-b-2 border-ink/10 bg-paper/70 px-4 py-4 sm:px-8">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-6 gap-y-1">
+          <a href="./" className="flex items-center gap-3 no-underline">
+            <img src="./icon.png" alt="" className="h-12 w-12 rounded-full" />
+            <span>
+              <span className="block font-display text-4xl font-semibold leading-none text-ink">LightMarfil</span>
+              <span className="block text-lg text-ink-soft">Prepara tus piezas para el láser</span>
+            </span>
+          </a>
+          <p className="text-lg text-ink-soft">El Rincón de Marfil · xTool S1</p>
         </div>
       </header>
-      <main className="overflow-x-hidden px-3 py-4 sm:px-4">
-        <p className="mb-3 px-1 text-base text-ink-soft">
-          Sube una foto o un dibujo: se prepara solo (foto → grabado de baldosa; dibujo → corte). Ajusta el
-          tamaño y descarga el SVG para abrirlo en XCS. Los ajustes técnicos están en «Avanzado».
-        </p>
+      <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-8 sm:py-8">
         <LightMarfilErrorBoundary>
-          <LightMarfilApp initialSvgUrl={null} modeDefaults={modeDefaults} />
+          <Wizard />
         </LightMarfilErrorBoundary>
       </main>
-      <footer className="px-4 pb-6 pt-2 text-center text-sm text-ink-soft sm:px-6">
-        Todo se hace en este ordenador: las fotos no se suben a ningún sitio.
+      <footer className="lm-no-print border-t-2 border-ink/10 px-4 py-6 text-center text-lg text-ink-soft sm:px-8">
+        <p>🔒 Todo se hace en este ordenador: tus fotos no se suben a ningún sitio.</p>
+        <p className="mt-1 text-base">
+          LightMarfil es software libre (GPL) ·{" "}
+          <a href={SOURCE_URL} className="underline decoration-2 underline-offset-4" rel="noreferrer">
+            código fuente
+          </a>
+        </p>
       </footer>
     </div>
   );

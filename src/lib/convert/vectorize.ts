@@ -8,18 +8,23 @@
 import {
   type LaserMode,
   type LaserParams,
-  type LaserPresetsMap,
-  defaultLaserParams,
-  suggestLaserParams,
+  operationFor,
   svgLaserComment,
-  usesBitmapEngrave,
 } from "@/lib/laser-params";
+import {
+  countInkBlobs,
+  dilateInk,
+  drawDisc,
+  erodeInk,
+  fillHoles,
+  inkBounds,
+  padGray,
+  smoothBinary,
+} from "./morph";
 import {
   type Gray,
   extractGray,
   fitInside,
-  grayToJpegBase64,
-  linearGray,
   normalizeGray,
   resizeGray,
   sharpenGray,
@@ -344,6 +349,125 @@ const DETAIL_TRACE: TraceOptions = {
   background: "transparent",
 };
 
+/** Ajustes de vectorizado que elige la usuaria (0 / sin cambios = como siempre). */
+export type VectorTuning = {
+  /** 0 = todo el detalle (por defecto), 1 = más limpio, 2 = muy simple. */
+  detail?: 0 | 1 | 2;
+  /** Grosor de línea −2…2 (pasos de ~0,12 mm). */
+  thickness?: number;
+  /** Solo llavero: agujero para la anilla y borde alrededor. */
+  keyring?: { hole: boolean; holeMm: number; borderMm: number } | null;
+};
+
+export type VectorResult = {
+  svg: string;
+  widthMm: number;
+  heightMm: number;
+  /** Piezas separadas que salen (aprox.). */
+  pieces: number;
+  warnings: string[];
+};
+
+/** Material mínimo alrededor del agujero de la anilla (mm). */
+const KEYRING_WALL_MM = 3;
+
+/** Opciones de potrace según el nivel de detalle y los píxeles por mm del trazo. */
+function tunedTrace(base: TraceOptions, detail: number, pxPerMm: number): TraceOptions {
+  if (!detail) return base;
+  const speckMm = detail >= 2 ? 0.7 : 0.3;
+  const speckPx = Math.round((Math.PI / 4) * Math.pow(speckMm * Math.max(1, pxPerMm), 2));
+  return {
+    ...base,
+    turdSize: Math.max(base.turdSize ?? 0, speckPx),
+    optTolerance: detail >= 2 ? 0.6 : 0.3,
+    alphaMax: detail >= 2 ? 1.15 : 1.0,
+  };
+}
+
+/**
+ * Llavero: rellena y engorda (borde) si se pide, y añade una pestaña con el
+ * agujero de la anilla arriba, con al menos 3 mm de material alrededor.
+ * Trabaja sobre la silueta en píxeles; el tamaño final sale de `sizeMm`.
+ */
+function addKeyring(
+  bin: Gray,
+  sizeMm: number,
+  opts: { hole: boolean; holeMm: number; borderMm: number },
+): { bin: Gray; warnings: string[] } {
+  const warnings: string[] = [];
+  const b0 = inkBounds(bin);
+  if (!b0) return { bin, warnings };
+  const bw = b0.maxX - b0.minX + 1;
+  const bh = b0.maxY - b0.minY + 1;
+  const holeR = Math.max(0.5, opts.holeMm / 2);
+  const tabR = holeR + KEYRING_WALL_MM;
+  // Píxeles por mm tales que el lado largo final (con borde y pestaña) mida sizeMm:
+  // ancho = bw + 2·borde·s ; alto = bh + (2·borde + agujero + 0,6 + pestaña)·s.
+  const kW = 2 * opts.borderMm;
+  const kH = 2 * opts.borderMm + (opts.hole ? holeR + 0.6 + tabR : 0);
+  const pxPerMm = Math.max(
+    bw / Math.max(sizeMm * 0.3, sizeMm - kW),
+    bh / Math.max(sizeMm * 0.3, sizeMm - kH),
+  );
+  const borderPx = Math.round(opts.borderMm * pxPerMm);
+  const tabPx = tabR * pxPerMm;
+  const pad = Math.ceil(borderPx + 2 * tabPx + 6);
+  let b = padGray(bin, pad, pad, pad, pad);
+  if (borderPx > 0) b = dilateInk(fillHoles(b), borderPx);
+  if (opts.hole) {
+    // Centrado arriba: el agujero queda justo por encima de la tinta que tiene debajo.
+    const bb = inkBounds(b)!;
+    const holePx = holeR * pxPerMm;
+    const bestX = Math.round((bb.minX + bb.maxX) / 2);
+    const x0 = Math.max(bb.minX, Math.round(bestX - holePx));
+    const x1 = Math.min(bb.maxX, Math.round(bestX + holePx));
+    let bestY = Number.POSITIVE_INFINITY;
+    for (let x = x0; x <= x1; x++) {
+      for (let y = bb.minY; y <= bb.maxY; y++) {
+        if (b.data[y * b.width + x] === 0) {
+          if (y < bestY) bestY = y;
+          break;
+        }
+      }
+    }
+    if (!Number.isFinite(bestY)) bestY = bb.minY;
+    const cy = bestY - holePx - 0.6 * pxPerMm;
+    drawDisc(b, bestX + 0.5, cy, tabPx, 0);
+    drawDisc(b, bestX + 0.5, cy, holePx, 255);
+  }
+  const minArea = Math.max(16, Math.round(pxPerMm * pxPerMm));
+  if (countInkBlobs(b, minArea) > 1) {
+    warnings.push(
+      "Hay partes sueltas que se caerán al cortar. Prueba a poner «Borde alrededor» o a engordar las líneas.",
+    );
+  }
+  const fb = inkBounds(b)!;
+  const m = Math.max(2, Math.round(pxPerMm * 0.5));
+  const left = Math.max(0, fb.minX - m);
+  const top = Math.max(0, fb.minY - m);
+  return {
+    bin: extractGray(
+      b,
+      left,
+      top,
+      Math.min(b.width - left, fb.maxX - fb.minX + 1 + 2 * m),
+      Math.min(b.height - top, fb.maxY - fb.minY + 1 + 2 * m),
+    ),
+    warnings,
+  };
+}
+
+/** Engorda/adelgaza las líneas del dibujo binario (pasos de ~0,12 mm). */
+function applyThickness(bitmap: Gray, thickness: number, sizeMm: number): Gray {
+  const t = Math.max(-2, Math.min(2, Math.round(thickness)));
+  if (!t) return bitmap;
+  const bb = inkBounds(bitmap);
+  if (!bb) return bitmap;
+  const pxPerMm = Math.max(bb.maxX - bb.minX + 1, bb.maxY - bb.minY + 1) / Math.max(1, sizeMm);
+  const r = Math.max(1, Math.round(Math.abs(t) * 0.12 * pxPerMm));
+  return t > 0 ? dilateInk(bitmap, r) : erodeInk(bitmap, r);
+}
+
 /** Capturas muy ampliadas: más suavizado; láminas HD: máxima fidelidad. */
 function detailTraceFor(pixelW: number, pixelH: number): TraceOptions {
   const short = Math.min(pixelW, pixelH);
@@ -386,14 +510,35 @@ function looksLikePendantPiece(c: PixelBox, imgW: number, imgH: number): boolean
  * Vectoriza el dibujo. Detecta manchas negras para recortar el lienzo al
  * dibujo; en láminas de colgantes separa cada pieza en un <g> independiente.
  */
-function vectorizeDetail(
+export function vectorizeDetail(
   image: Gray,
   widthMm: number,
   heightMm: number,
   laserComment?: string,
-): string {
-  const bitmap = prepareDetailBitmap(image);
+  tuning?: VectorTuning,
+): VectorResult {
+  const detail = tuning?.detail ?? 0;
+  const sizeMm = Math.max(widthMm, heightMm);
+  const warnings: string[] = [];
+  let bitmap = applyThickness(prepareDetailBitmap(image), tuning?.thickness ?? 0, sizeMm);
+  if (detail > 0) {
+    // Más limpio / muy simple: bordes suaves y sin motas antes de trazar.
+    const bb = inkBounds(bitmap);
+    if (bb) {
+      const ppm = Math.max(bb.maxX - bb.minX + 1, bb.maxY - bb.minY + 1) / Math.max(1, sizeMm);
+      bitmap = smoothBinary(bitmap, Math.max(1.5, (detail >= 2 ? 0.25 : 0.1) * ppm));
+    }
+  }
   const info = { width: bitmap.width, height: bitmap.height };
+  const wholePxPerMm = Math.max(info.width, info.height) / Math.max(1, sizeMm);
+  const done = (svg: string, wMm: number, hMm: number, pieces: number): VectorResult => ({
+    svg,
+    widthMm: wMm,
+    heightMm: hMm,
+    pieces,
+    warnings,
+  });
+
 
   // Cierre ligero solo para DETECTAR piezas (une detalle al marco del collar).
   // El trazo real sigue usando el binario nítido, no el dilatado.
@@ -466,16 +611,32 @@ function vectorizeDetail(
    * La prep por histéresis ya da la fidelidad; trocear perdía títulos/líneas.
    */
   const sheetMode = cluster.length >= 12;
+  const wantsKeyring = Boolean(
+    tuning?.keyring && (tuning.keyring.hole || tuning.keyring.borderMm > 0),
+  );
+  if (wantsKeyring && (sheetMode || !treatAsSingle)) {
+    warnings.push(
+      "No se ha añadido el agujero ni el borde porque hay varias piezas. Sube una sola silueta.",
+    );
+  }
   if (sheetMode) {
-    const svg = traceSvg(bitmap, detailTraceFor(info.width, info.height));
+    const svg = traceSvg(
+      bitmap,
+      tunedTrace(detailTraceFor(info.width, info.height), detail, wholePxPerMm),
+    );
     const fitted = fitCanvasMm(widthMm, heightMm, info.width / info.height);
-    return finalizeLightMarfilSvg(
-      svg,
-      info.width,
-      info.height,
+    return done(
+      finalizeLightMarfilSvg(
+        svg,
+        info.width,
+        info.height,
+        fitted.widthMm,
+        fitted.heightMm,
+        laserComment,
+      ),
       fitted.widthMm,
       fitted.heightMm,
-      laserComment,
+      cluster.length,
     );
   }
 
@@ -519,15 +680,29 @@ function vectorizeDetail(
         "nearest",
       );
     }
-    const svg = traceSvg(crop, detailTraceFor(crop.width, crop.height));
+    if (wantsKeyring && tuning?.keyring) {
+      const k = addKeyring(crop, sizeMm, tuning.keyring);
+      crop = k.bin;
+      warnings.push(...k.warnings);
+    }
+    const cropPxPerMm = Math.max(crop.width, crop.height) / Math.max(1, sizeMm);
+    const svg = traceSvg(
+      crop,
+      tunedTrace(detailTraceFor(crop.width, crop.height), detail, cropPxPerMm),
+    );
     const fitted = fitCanvasMm(widthMm, heightMm, crop.width / crop.height);
-    return finalizeLightMarfilSvg(
-      svg,
-      crop.width,
-      crop.height,
+    return done(
+      finalizeLightMarfilSvg(
+        svg,
+        crop.width,
+        crop.height,
+        fitted.widthMm,
+        fitted.heightMm,
+        laserComment,
+      ),
       fitted.widthMm,
       fitted.heightMm,
-      laserComment,
+      use.length,
     );
   }
 
@@ -546,6 +721,7 @@ function vectorizeDetail(
     const longCrop = Math.max(width, height);
     let sx = 1;
     let sy = 1;
+    let pieceScale = 1;
     if (longCrop < 1400) {
       const scale = Math.min(4.5, 1600 / longCrop);
       const outW = Math.max(1, Math.round(width * scale));
@@ -553,11 +729,19 @@ function vectorizeDetail(
       cropBin = resizeGray(cropBin, outW, outH, "nearest");
       sx = width / outW;
       sy = height / outH;
+      pieceScale = outW / width;
     }
 
     let pieceSvg: string;
     try {
-      pieceSvg = traceSvg(cropBin, detailTraceFor(cropBin.width, cropBin.height));
+      pieceSvg = traceSvg(
+        cropBin,
+        tunedTrace(
+          detailTraceFor(cropBin.width, cropBin.height),
+          detail,
+          wholePxPerMm * pieceScale,
+        ),
+      );
     } catch {
       continue;
     }
@@ -576,15 +760,23 @@ function vectorizeDetail(
 
   // Si el troceo pierde demasiadas piezas, devolver lámina entera (máxima fidelidad)
   if (!groups.length || (pieces.length >= 12 && groups.length < pieces.length * 0.55)) {
-    const svg = traceSvg(bitmap, detailTraceFor(info.width, info.height));
+    const svg = traceSvg(
+      bitmap,
+      tunedTrace(detailTraceFor(info.width, info.height), detail, wholePxPerMm),
+    );
     const fitted = fitCanvasMm(widthMm, heightMm, info.width / info.height);
-    return finalizeLightMarfilSvg(
-      svg,
-      info.width,
-      info.height,
+    return done(
+      finalizeLightMarfilSvg(
+        svg,
+        info.width,
+        info.height,
+        fitted.widthMm,
+        fitted.heightMm,
+        laserComment,
+      ),
       fitted.widthMm,
       fitted.heightMm,
-      laserComment,
+      pieces.length,
     );
   }
 
@@ -599,16 +791,21 @@ function vectorizeDetail(
       .filter(Boolean)
       .join(" | "),
   );
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${fitted.widthMm}mm" height="${fitted.heightMm}mm" viewBox="0 0 ${info.width} ${info.height}" preserveAspectRatio="xMidYMid meet">
+  return done(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${fitted.widthMm}mm" height="${fitted.heightMm}mm" viewBox="0 0 ${info.width} ${info.height}" preserveAspectRatio="xMidYMid meet">
   <!-- ${pieceComment} -->
   ${groups.join("\n  ")}
-</svg>`;
+</svg>`,
+    fitted.widthMm,
+    fitted.heightMm,
+    groups.length,
+  );
 }
 
 /**
  * Ajusta mm del lienzo al aspect ratio de la imagen (que quepa en la caja pedida).
  */
-function fitCanvasMm(
+export function fitCanvasMm(
   reqW: number,
   reqH: number,
   imageAspect: number,
@@ -679,14 +876,15 @@ function finalizeLightMarfilSvg(
   return out;
 }
 
-/** Resolucion interna de bitmap en exportaciones XCS (p. ej. PerroPutch.svg). */
+/** Resolucion interna de bitmap en exportaciones XCS (p. ej. PerroPutch.svg): 1254 px por 100 mm. */
 const XCS_BITMAP_PX = 1254;
-/** viewBox en unidades mm que XCS usa al exportar (100 mm = lado baldosa). */
+/** viewBox en unidades que XCS usa al exportar (100 = ancho de la pieza). */
 const XCS_VIEWBOX_MM = 100;
 
 /** Comentarios XML solo ASCII: XCS a veces falla con acentos en <!-- -->. */
 function asciiXmlComment(text: string) {
   return text
+    .replace(/[–—]/g, "-")
     .normalize("NFD")
     .replace(/[̀-ͯ]/g, "")
     .replace(/·/g, "-")
@@ -695,39 +893,29 @@ function asciiXmlComment(text: string) {
 }
 
 /**
- * SVG estilo XCS para baldosa fotografica: embebe JPEG como <image> (una sola vez).
- * Formato nativo XCS: viewBox 0 0 100 100 + matrix + imagen 1254px + solo xlink:href.
+ * Píxeles por mm de la foto incrustada: como los SVG de XCS (1254 px cada 100 mm)
+ * o más si se piden más líneas/cm. Así una pieza de 150 mm ya no se queda en 1254 px.
  */
-async function buildXcsBitmapSvg(image: Gray, params: LaserParams) {
-  const srcW = image.width || 1024;
-  const srcH = image.height || 1024;
-  const contrast = Number.isFinite(params.contrast) ? params.contrast : 1;
-  const brightness = Number.isFinite(params.brightness) ? params.brightness : 0;
+export function photoPxPerMm(linesPerCm: number) {
+  return Math.max(XCS_BITMAP_PX / XCS_VIEWBOX_MM, (Number(linesPerCm) || 100) / 10);
+}
 
-  // Orden real de sharp: grayscale → resize (fill si es cuadrada; si no, cover
-  // centrado) → linear → normalize (no el de la cadena de llamadas).
-  let sized: Gray;
-  if (srcW === srcH) {
-    sized = resizeGray(image, XCS_BITMAP_PX, XCS_BITMAP_PX);
-  } else {
-    const scale = Math.max(XCS_BITMAP_PX / srcW, XCS_BITMAP_PX / srcH);
-    const coverW = Math.max(XCS_BITMAP_PX, Math.round(srcW * scale));
-    const coverH = Math.max(XCS_BITMAP_PX, Math.round(srcH * scale));
-    sized = extractGray(
-      resizeGray(image, coverW, coverH),
-      Math.floor((coverW - XCS_BITMAP_PX + 1) / 2),
-      Math.floor((coverH - XCS_BITMAP_PX + 1) / 2),
-      XCS_BITMAP_PX,
-      XCS_BITMAP_PX,
-    );
-  }
-  const adjusted = normalizeGray(linearGray(sized, contrast, brightness));
-  const b64 = await grayToJpegBase64(adjusted, 0.8);
-
-  const sizeMm = params.sizeMm || XCS_VIEWBOX_MM;
-  const viewUnits = XCS_VIEWBOX_MM;
-  const scale = viewUnits / XCS_BITMAP_PX;
-  const comment = asciiXmlComment(svgLaserComment(params));
+/**
+ * SVG estilo XCS con la foto (JPEG) incrustada una sola vez.
+ * Formato nativo XCS: viewBox de 100 unidades de ancho + matrix + imagen en px.
+ */
+export function buildXcsBitmapSvg(
+  jpegBase64: string,
+  pixelW: number,
+  pixelH: number,
+  widthMm: number,
+  heightMm: number,
+  params: LaserParams,
+) {
+  const viewW = XCS_VIEWBOX_MM;
+  const viewH = Math.round(((XCS_VIEWBOX_MM * heightMm) / Math.max(0.01, widthMm)) * 1000) / 1000;
+  const scale = viewW / pixelW;
+  const comment = asciiXmlComment(svgLaserComment(params, "engrave-photo"));
   const modeHint = asciiXmlComment(
     `Bitmap ${params.bitmapMode} · grises ${params.greyscale ? "ON" : "OFF"} · invertir ${
       params.invert ? "ON" : "OFF"
@@ -738,65 +926,36 @@ async function buildXcsBitmapSvg(image: Gray, params: LaserParams) {
 <!-- Created for xTool Creative Space - El Rincon de Marfil
      ${comment}
      ${modeHint}
-     (XCS no guarda invertir/grises en el SVG; dejarlos asi al procesar.)
+     (XCS no guarda invertir/grises en el SVG; ponerlos al procesar.)
 -->
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xcs="https://www.xtool.com/pages/software" version="1.1" preserveAspectRatio="xMinYMin meet" width="${sizeMm}mm" height="${sizeMm}mm" viewBox="0 0 ${viewUnits} ${viewUnits}">
-<image transform="matrix(${scale},0,0,${scale},0,0)" stroke="none" fill="none" data-view-type="laser" x="0" y="0" width="${XCS_BITMAP_PX}" height="${XCS_BITMAP_PX}" href="data:image/jpeg;base64,${b64}" xlink:href="data:image/jpeg;base64,${b64}" preserveAspectRatio="xMidYMid meet" xcs:image="true"></image>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xcs="https://www.xtool.com/pages/software" version="1.1" preserveAspectRatio="xMinYMin meet" width="${widthMm}mm" height="${heightMm}mm" viewBox="0 0 ${viewW} ${viewH}">
+<image transform="matrix(${scale},0,0,${scale},0,0)" stroke="none" fill="none" data-view-type="laser" x="0" y="0" width="${pixelW}" height="${pixelH}" href="data:image/jpeg;base64,${jpegBase64}" xlink:href="data:image/jpeg;base64,${jpegBase64}" preserveAspectRatio="xMidYMid meet" xcs:image="true"></image>
 </svg>
 `;
 }
 
-/**
- * Convierte imagen a markup SVG.
- * - bitmap: SVG estilo XCS con JPEG embebido (grabado).
- * - vector: potrace a paths (dibujo completo).
- * - auto: prioriza contentClass (foto→bitmap, dibujo→vector); si no, según modo láser.
- */
-export async function imageToSvgMarkup(
-  image: Gray,
-  options?: {
-    kind?: "bitmap" | "vector" | "auto";
-    mode?: LaserMode;
-    sizeMm?: number;
-    widthMm?: number;
-    heightMm?: number;
-    /** Si se pasa, se usa tal cual (sin suggest). */
-    laserParams?: LaserParams;
-    storedPresets?: LaserPresetsMap | null;
-    photoQuality?: { mean?: number; stdev?: number };
-    /** Clasificación de contenido (foto vs dibujo lineal). */
-    contentClass?: "line-art" | "photo";
-  },
-): Promise<string> {
-  const mode: LaserMode =
-    options?.mode ?? (options?.kind === "vector" ? "corte" : "baldosa");
+/** Comentario de vectores con los valores del proceso que toca (corte o grabado). */
+export function vectorLaserComment(params: LaserParams, mode: LaserMode) {
+  return svgLaserComment(params, operationFor(mode, "vector"));
+}
 
-  let kind: "bitmap" | "vector";
-  if (options?.kind === "bitmap" || options?.kind === "vector") {
-    kind = options.kind;
-  } else if (options?.contentClass === "line-art") {
-    kind = "vector";
-  } else if (options?.contentClass === "photo") {
-    kind = "bitmap";
-  } else {
-    kind = usesBitmapEngrave(mode) ? "bitmap" : "vector";
+/** Cambia los mm del lienzo de un SVG ya vectorizado (sin volver a trazar) y su comentario. */
+export function resizeVectorSvgMm(
+  svg: string,
+  widthMm: number,
+  heightMm: number,
+  laserComment?: string,
+) {
+  let out = svg.replace(/<svg\b[^>]*>/, (tag) =>
+    tag
+      .replace(/\swidth="[^"]*"/, ` width="${widthMm}mm"`)
+      .replace(/\sheight="[^"]*"/, ` height="${heightMm}mm"`),
+  );
+  if (laserComment != null) {
+    const c = asciiXmlComment(
+      [`LightMarfil ${widthMm}x${heightMm}mm`, laserComment].filter(Boolean).join(" | "),
+    );
+    out = out.replace(/<!--[\s\S]*?-->/, `<!-- ${c} -->`);
   }
-
-  const params: LaserParams = options?.laserParams
-    ? { ...options.laserParams }
-    : suggestLaserParams(mode, options?.photoQuality, options?.storedPresets);
-
-  const widthMm =
-    options?.widthMm ??
-    options?.sizeMm ??
-    params.sizeMm ??
-    defaultLaserParams(mode, options?.storedPresets).sizeMm;
-  const heightMm = options?.heightMm ?? options?.widthMm ?? options?.sizeMm ?? widthMm;
-  params.sizeMm = widthMm;
-
-  if (kind === "bitmap") {
-    return buildXcsBitmapSvg(image, params);
-  }
-
-  return vectorizeDetail(image, widthMm, heightMm, svgLaserComment(params));
+  return out;
 }

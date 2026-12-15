@@ -73,15 +73,39 @@ export const LASER_MODES: LaserMode[] = [
 ];
 
 export const LASER_MODE_LABELS: Record<LaserMode, string> = {
-  baldosa: "Baldosa",
-  iman: "Imán",
-  "iman-nevera": "Imán nevera (7.5 cm)",
-  corte: "Corte / silueta",
-  marco: "Marco",
-  portabotellas: "Portabotellas",
-  libreta: "Libreta",
-  llavero: "Llavero",
+  baldosa: "Baldosa con foto",
+  iman: "Imán de madera recortado",
+  "iman-nevera": "Imán de cerámica con foto",
+  corte: "Silueta recortada",
+  marco: "Marco con foto",
+  portabotellas: "Portabotellas con foto",
+  libreta: "Libreta con foto",
+  llavero: "Llavero de mascota",
 };
+
+/** Lo que hace el láser con el archivo. */
+export type LaserOperation = "engrave-photo" | "engrave-vector" | "cut";
+
+/** Productos que se recortan (silueta de madera). El resto solo se graba. */
+export function isCutMode(mode: LaserMode) {
+  return mode === "corte" || mode === "iman" || mode === "llavero";
+}
+
+/**
+ * Modo cuyos valores de láser se usan según lo que sale del archivo:
+ * - foto (bitmap) en un producto de corte → valores de grabado en madera (llavero);
+ * - silueta (vector) en el llavero → valores de corte (el preset del llavero es de grabado).
+ */
+export function recipeSourceMode(mode: LaserMode, kind: "bitmap" | "vector"): LaserMode {
+  if (kind === "bitmap") return usesBitmapEngrave(mode) ? mode : "llavero";
+  if (isCutMode(mode)) return usesBitmapEngrave(mode) ? "corte" : mode;
+  return mode;
+}
+
+export function operationFor(mode: LaserMode, kind: "bitmap" | "vector"): LaserOperation {
+  if (kind === "bitmap") return "engrave-photo";
+  return isCutMode(mode) ? "cut" : "engrave-vector";
+}
 
 export type LaserPresetFields = Pick<
   LaserParams,
@@ -224,12 +248,21 @@ export function serializeLaserPresets(presets: LaserPresetsMap): string {
   return JSON.stringify(presets);
 }
 
-/** Normaliza velocidad: valores antiguos en mm/min (>500) → mm/s. */
-export function normalizeSpeedMmS(raw: number | undefined, fallback: number) {
+/** Velocidad máxima del xTool S1 (mm/s). */
+export const MAX_SPEED_MM_S = 600;
+
+/**
+ * Velocidad guardada: el valor en mm/s se respeta tal cual (solo se acota a lo que
+ * admite el S1). Únicamente el campo antiguo `speedMmMin` se pasa de mm/min a mm/s.
+ */
+export function normalizeSpeedMmS(
+  raw: number | undefined,
+  fallback: number,
+  opts?: { legacyMmMin?: boolean },
+) {
   if (!Number.isFinite(raw as number)) return fallback;
   const n = Number(raw);
-  // Legacy: guardábamos ~140–220 como mm/min.
-  if (n > 500) return Math.round((n / 60) * 10) / 10;
+  if (opts?.legacyMmMin) return Math.round((n / 60) * 10) / 10;
   return n;
 }
 
@@ -241,14 +274,17 @@ export function resolveModePreset(
   const override = stored?.[mode] as Partial<LaserPresetFields & { speedMmMin?: number }> | undefined;
   if (!override) return { ...builtIn };
 
-  const speedRaw =
-    override.speedMmS ??
-    (override as { speedMmMin?: number }).speedMmMin ??
-    builtIn.speedMmS;
+  const legacyMmMin = (override as { speedMmMin?: number }).speedMmMin;
+  const speedMmS =
+    override.speedMmS != null
+      ? normalizeSpeedMmS(override.speedMmS, builtIn.speedMmS)
+      : legacyMmMin != null
+        ? normalizeSpeedMmS(legacyMmMin, builtIn.speedMmS, { legacyMmMin: true })
+        : builtIn.speedMmS;
 
   return {
     sizeMm: override.sizeMm ?? builtIn.sizeMm,
-    speedMmS: normalizeSpeedMmS(speedRaw, builtIn.speedMmS),
+    speedMmS,
     powerPercent: override.powerPercent ?? builtIn.powerPercent,
     passes: override.passes ?? builtIn.passes,
     material: override.material ?? builtIn.material,
@@ -291,7 +327,7 @@ export function suggestLaserParams(
   const stdev = quality?.stdev ?? 50;
   const notes: string[] = [
     mode === "baldosa"
-      ? "XCS: Stucki + grises + invertir (como baldosa Thor)."
+      ? "XCS: Stucki + grises + invertir."
       : "Preset de material.",
   ];
 
@@ -316,19 +352,21 @@ export function suggestLaserParams(
       contrast = 1.06;
       notes.push("Poco contraste: +6%.");
     }
-  } else {
+  } else if (usesBitmapEngrave(mode)) {
+    // Grabado de foto en madera: solo retoques suaves y nunca por encima del preset
+    // más un poco (antes «menos potencia» podía subirla de 28 % a 45 %).
     if (mean < 55) {
-      powerPercent = Math.min(92, powerPercent + 10);
-      speedMmS = Math.max(2, speedMmS * 0.9);
-      brightness = 12;
-      notes.push("Foto oscura: más potencia.");
+      powerPercent = Math.min(base.powerPercent + 4, powerPercent + 4);
+      brightness = 8;
+      notes.push("Foto oscura: toque de potencia.");
     } else if (mean > 200) {
-      powerPercent = Math.max(45, powerPercent - 8);
-      brightness = -6;
-      notes.push("Foto muy clara: menos potencia.");
+      powerPercent = Math.max(5, powerPercent - 3);
+      brightness = -4;
+      notes.push("Foto muy clara: algo menos de potencia.");
     }
-    if (stdev < 28) contrast = 1.08;
+    if (stdev < 28) contrast = 1.06;
   }
+  // Corte (silueta): la potencia y la velocidad no dependen de la imagen.
 
   return {
     ...base,
@@ -350,10 +388,10 @@ export function parseLaserParams(
   if (!raw?.trim()) return fallback;
   try {
     const data = JSON.parse(raw) as Partial<LaserParams> & { speedMmMin?: number };
-    const speedMmS = normalizeSpeedMmS(
-      data.speedMmS ?? data.speedMmMin,
-      fallback.speedMmS,
-    );
+    const speedMmS =
+      data.speedMmS != null
+        ? normalizeSpeedMmS(data.speedMmS, fallback.speedMmS)
+        : normalizeSpeedMmS(data.speedMmMin, fallback.speedMmS, { legacyMmMin: true });
     return clampLaserParams({
       ...fallback,
       ...data,
@@ -384,9 +422,9 @@ export function clampLaserParams(params: LaserParams): LaserParams {
     : "Stucki";
 
   return {
-    sizeMm: clamp(Math.round(params.sizeMm), 20, 300),
-    speedMmS: clamp(Number(params.speedMmS) || 150, 0.5, 400),
-    powerPercent: clamp(Math.round(params.powerPercent), 5, 100),
+    sizeMm: clamp(Math.round(Number(params.sizeMm) * 2) / 2, 10, 490),
+    speedMmS: clamp(Math.round((Number(params.speedMmS) || 150) * 10) / 10, 0.5, MAX_SPEED_MM_S),
+    powerPercent: clamp(Math.round(params.powerPercent), 1, 100),
     contrast: clamp(Number(params.contrast) || 1, 0.85, 1.35),
     brightness: clamp(Math.round(params.brightness), -30, 30),
     passes: clamp(Math.round(params.passes) || 1, 1, 4),
@@ -408,7 +446,8 @@ export function laserParamsFromForm(
   opts?: { /** Leer checkboxes XCS aunque el modo no sea bitmap (LightMarfil Avanzado). */ readCheckboxes?: boolean },
 ): LaserParams {
   const base = defaultLaserParams(mode, storedPresets);
-  const speedRaw = Number(form.get("speedMmS") || form.get("speedMmMin") || base.speedMmS);
+  // Lo que escribe la usuaria se respeta (mm/s); nada de convertir desde mm/min.
+  const speedRaw = Number(form.get("speedMmS") || base.speedMmS);
   const bitmapModes: BitmapMode[] = [
     "Grayscale",
     "Stucki",
@@ -427,7 +466,7 @@ export function laserParamsFromForm(
 
   return clampLaserParams({
     sizeMm: Number(form.get("sizeMm") || base.sizeMm),
-    speedMmS: normalizeSpeedMmS(speedRaw, base.speedMmS),
+    speedMmS: Number.isFinite(speedRaw) && speedRaw > 0 ? speedRaw : base.speedMmS,
     powerPercent: Number(form.get("powerPercent") || base.powerPercent),
     contrast: Number(form.get("contrast") || base.contrast),
     brightness: Number(
@@ -448,19 +487,53 @@ export function laserParamsFromForm(
   });
 }
 
-/** Comentario embebido en el SVG para leer al abrir en XCS. */
-export function svgLaserComment(params: LaserParams): string {
+/**
+ * Valores de láser para lo que de verdad sale del archivo (A2 del informe):
+ * tamaño y material del producto elegido; potencia/velocidad del modo que toca
+ * (una silueta de llavero se corta con los valores de corte, no con los de grabado).
+ * Los retoques según el brillo de la foto solo se aplican al grabado de fotos.
+ */
+export function paramsForOutput(
+  mode: LaserMode,
+  kind: "bitmap" | "vector",
+  storedPresets?: LaserPresetsMap | null,
+  quality?: PhotoQualityHints | null,
+): LaserParams {
+  const source = recipeSourceMode(mode, kind);
+  const product = resolveModePreset(mode, storedPresets);
+  const base =
+    kind === "bitmap"
+      ? suggestLaserParams(source, quality, storedPresets)
+      : defaultLaserParams(source, storedPresets);
+  const operation = operationFor(mode, kind);
+  return {
+    ...base,
+    sizeMm: product.sizeMm,
+    material: product.material,
+    notes:
+      operation === "cut"
+        ? "XCS: Cortar."
+        : operation === "engrave-vector"
+          ? "XCS: Grabar (relleno)."
+          : base.notes,
+  };
+}
+
+/** Comentario embebido en el SVG (XCS no lo lee; queda como referencia). */
+export function svgLaserComment(params: LaserParams, operation?: LaserOperation): string {
+  const photo = operation == null || operation === "engrave-photo";
   return [
     "El Rincon de Marfil · xTool S1 / XCS",
+    operation === "cut" ? "Proceso: Cortar" : operation === "engrave-vector" ? "Proceso: Grabar" : "",
     `Tamaño: ${params.sizeMm} mm`,
     `Velocidad: ${params.speedMmS} mm/s`,
     `Potencia: ${params.powerPercent}%`,
     `Pasadas: ${params.passes}`,
-    `Bitmap: ${params.bitmapMode}`,
-    `Líneas/cm: ${params.linesPerCm}`,
-    `Grises: ${params.greyscale ? "ON" : "OFF"}`,
-    `Invertir: ${params.invert ? "ON" : "OFF"}`,
-    `Bidireccional: ${params.bidirectional ? "ON" : "OFF"}`,
+    photo ? `Bitmap: ${params.bitmapMode}` : "",
+    photo ? `Líneas/cm: ${params.linesPerCm}` : "",
+    photo ? `Grises: ${params.greyscale ? "ON" : "OFF"}` : "",
+    photo ? `Invertir: ${params.invert ? "ON" : "OFF"}` : "",
+    photo ? `Bidireccional: ${params.bidirectional ? "ON" : "OFF"}` : "",
     `Material: ${params.material}`,
     params.notes ? `Nota: ${params.notes}` : "",
   ]

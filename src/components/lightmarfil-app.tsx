@@ -98,13 +98,28 @@ function normalizeIdList(ids: unknown): string[] {
   return raw.filter((id): id is string => typeof id === "string" && id.length > 0);
 }
 
+function plural(n: number, one: string, many: string) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
 export function LightMarfilApp({
   initialSvgUrl,
+  initialSvgMarkup,
   modeDefaults,
+  embedded = false,
+  onSvgChange,
 }: {
   initialSvgUrl?: string | null;
+  /** SVG con el que arranca (modo integrado en el asistente). */
+  initialSvgMarkup?: string | null;
   modeDefaults?: LightMarfilModeDefaults;
+  /** Dentro del asistente: sin importar ni descargar (lo hace el asistente). */
+  embedded?: boolean;
+  /** Se llama con el SVG listo para descargar tras cada cambio. */
+  onSvgChange?: (svgText: string) => void;
 } = {}) {
+  const onSvgChangeRef = useRef(onSvgChange);
+  onSvgChangeRef.current = onSvgChange;
   const svgHostRef = useRef<HTMLDivElement>(null);
   const canvasFrameRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -247,6 +262,14 @@ export function LightMarfilApp({
     return svgHostRef.current?.querySelector("svg") as SVGSVGElement | null;
   }, []);
 
+  /** Avisa al asistente del SVG actual (tras editar, deshacer o rehacer). */
+  const emitChange = useCallback(() => {
+    const cb = onSvgChangeRef.current;
+    const svg = svgHostRef.current?.querySelector("svg") as SVGSVGElement | null;
+    if (!cb || !svg) return;
+    cb(serializeSvgForDownload(svg));
+  }, []);
+
   const selectedElements = useCallback(() => {
     const svg = getSvg();
     if (!svg) return [];
@@ -380,7 +403,8 @@ export function LightMarfilApp({
     setHistory(next);
     setHistoryIndex(next.length - 1);
     markNudgeDirty(false);
-  }, [getSvg]);
+    emitChange();
+  }, [getSvg, emitChange]);
 
   /** Si hay nudge de flechas sin keyup, lo fija en el historial antes de undo/otra acción. */
   const flushPendingNudge = useCallback(() => {
@@ -488,6 +512,22 @@ export function LightMarfilApp({
   );
 
   useEffect(() => {
+    if (!initialSvgMarkup) return;
+    try {
+      const count = mountSvg(initialSvgMarkup);
+      setStatus({
+        tone: "ok",
+        text: `${plural(count, "pieza", "piezas")}. Clic en una pieza para elegirla; arrastra para moverla.`,
+      });
+    } catch (err) {
+      setStatus({
+        tone: "err",
+        text: err instanceof Error ? err.message : "No se pudo abrir el diseño en el editor.",
+      });
+    }
+  }, [initialSvgMarkup, mountSvg]);
+
+  useEffect(() => {
     if (!initialSvgUrl) return;
     let cancelled = false;
     (async () => {
@@ -528,6 +568,8 @@ export function LightMarfilApp({
     historyIndexRef.current = nextIdx;
     setHistoryIndex(nextIdx);
     restoreSnapshot(hist[nextIdx]!);
+    emitChange();
+    setStatus({ tone: "ok", text: "Deshecho." });
   }
 
   function redo() {
@@ -540,6 +582,8 @@ export function LightMarfilApp({
     historyIndexRef.current = nextIdx;
     setHistoryIndex(nextIdx);
     restoreSnapshot(hist[nextIdx]!);
+    emitChange();
+    setStatus({ tone: "ok", text: "Rehecho." });
   }
 
   useEffect(() => {
@@ -996,6 +1040,7 @@ export function LightMarfilApp({
     function onKey(e: KeyboardEvent) {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if ((e.target as HTMLElement)?.closest?.("[data-lm-outside]")) return;
       const act = actionsRef.current;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
@@ -1008,7 +1053,8 @@ export function LightMarfilApp({
         act.redo();
         return;
       }
-      if (e.key === "Delete" || e.key === "Backspace") {
+      // Solo Supr (no Retroceso) y nunca con el foco en un botón o enlace.
+      if (e.key === "Delete" && tag !== "BUTTON" && tag !== "A") {
         e.preventDefault();
         act.doDelete();
         return;
@@ -1315,7 +1361,7 @@ export function LightMarfilApp({
         text: added
           ? newIds.length > 1
             ? `Separadas ${newIds.length} piezas. Marco / Shift / Ctrl+A y Borrar = en bloque.`
-            : `Desagrupado (+${added}). Clic en un ojo y Delete para quitarlo.`
+            : `Desagrupado (+${added}). Clic en una pieza y tecla Supr para quitarla.`
           : "Nada que desagrupar: no hay grupo ni path compuesto que partir.",
       });
     } finally {
@@ -1366,7 +1412,7 @@ export function LightMarfilApp({
     pushHistory();
     setStatus({
       tone: "ok",
-      text: "Quitada la pieza más grande. Deshaz si no era el fondo.",
+      text: "Borrada la pieza más grande. Pulsa «Deshacer» si no era la que querías.",
     });
   }
 
@@ -1563,13 +1609,13 @@ export function LightMarfilApp({
             setStatus({
               tone: fitted ? "ok" : "idle",
               text: fitted
-                ? `Listo (${count} piezas)${summary}. Clic = seleccionar · arrastra · asas = escalar.`
-                : `Importado (${count} piezas)${summary}, pero no se pudo ajustar al lienzo. Prueba «Ajustar al lienzo».`,
+                ? `Listo (${plural(count, "pieza", "piezas")})${summary}. Clic = seleccionar · arrastra · asas = escalar.`
+                : `Importado (${plural(count, "pieza", "piezas")})${summary}, pero no se pudo ajustar al lienzo. Prueba «Ajustar al lienzo».`,
             });
           } else {
             setStatus({
               tone: "ok",
-              text: `Listo (${count} piezas)${summary}. Clic = seleccionar · arrastra · asas = escalar.`,
+              text: `Listo (${plural(count, "pieza", "piezas")})${summary}. Clic = seleccionar · arrastra · asas = escalar.`,
             });
           }
         } catch (error) {
@@ -1637,6 +1683,9 @@ export function LightMarfilApp({
 
   const hasSel = selectedIds.length > 0;
   const singleSel = selectedIds.length === 1;
+  const liveSvg = svgReady ? getSvg() : null;
+  const hasPhoto = Boolean(liveSvg?.querySelector("image"));
+  const hasVectors = Boolean(liveSvg?.querySelector("path, polygon, polyline, rect, circle, ellipse, line"));
   // Bloqueado: proporción del viewBox. Libre: mm del panel (= export DXF/SVG).
   const aspect = lockAspect
     ? viewAspect > 0
@@ -1688,12 +1737,13 @@ export function LightMarfilApp({
 
   return (
     <div className="overflow-hidden rounded-lg border border-line bg-paper-deep/20">
+      {!embedded ? (
       <div className="space-y-3 border-b border-line bg-paper px-3 py-3">
-        <p className="text-xs font-semibold uppercase tracking-[0.12em] text-ink-soft">
+        <p className="text-sm font-semibold uppercase tracking-[0.12em] text-ink-soft">
           1. Importar
         </p>
         <div className="flex flex-wrap items-end gap-3">
-          <div className="flex min-h-11 flex-col justify-center gap-0.5 text-xs text-ink-soft">
+          <div className="flex min-h-11 flex-col justify-center gap-0.5 text-sm text-ink-soft">
             <span className="font-medium text-ink">Modo: Automático</span>
             <span>Analiza foto vs dibujo y elige presets</span>
           </div>
@@ -1707,7 +1757,7 @@ export function LightMarfilApp({
             value={heightMm}
             onChange={onHeightMmChange}
           />
-          <label className="flex min-h-11 items-center gap-2 text-xs text-ink-soft">
+          <label className="flex min-h-11 items-center gap-2 text-sm text-ink-soft">
             <input
               type="checkbox"
               checked={lockAspect}
@@ -1760,7 +1810,7 @@ export function LightMarfilApp({
         {showAdvancedImport ? (
           <div className="space-y-3 rounded-lg border border-line bg-paper-deep/30 p-3">
             <div className="flex flex-wrap items-end gap-3">
-              <label className="flex flex-col gap-1 text-xs text-ink-soft">
+              <label className="flex flex-col gap-1 text-sm text-ink-soft">
                 Forzar modo láser
                 <select
                   value={laserMode}
@@ -1777,7 +1827,7 @@ export function LightMarfilApp({
                   ))}
                 </select>
               </label>
-              <label className="flex flex-col gap-1 text-xs text-ink-soft">
+              <label className="flex flex-col gap-1 text-sm text-ink-soft">
                 Forzar conversión
                 <select
                   value={convertKind}
@@ -1790,7 +1840,7 @@ export function LightMarfilApp({
                 </select>
               </label>
             </div>
-            <p className="text-xs font-medium uppercase tracking-[0.08em] text-ink-soft">
+            <p className="text-sm font-medium uppercase tracking-[0.08em] text-ink-soft">
               Parámetros xTool / XCS
             </p>
             <div className="flex flex-wrap items-end gap-3">
@@ -1835,7 +1885,7 @@ export function LightMarfilApp({
                 onChange={(n) => patchLaserFields({ brightness: n })}
                 step={1}
               />
-              <label className="flex flex-col gap-1 text-xs text-ink-soft">
+              <label className="flex flex-col gap-1 text-sm text-ink-soft">
                 Bitmap XCS
                 <select
                   value={laserFields.bitmapMode}
@@ -1853,7 +1903,7 @@ export function LightMarfilApp({
                   ))}
                 </select>
               </label>
-              <label className="flex min-w-[14rem] flex-1 flex-col gap-1 text-xs text-ink-soft">
+              <label className="flex min-w-[14rem] flex-1 flex-col gap-1 text-sm text-ink-soft">
                 Material
                 <input
                   type="text"
@@ -1866,7 +1916,7 @@ export function LightMarfilApp({
               </label>
             </div>
             <div className="flex flex-wrap items-center gap-4">
-              <label className="flex items-center gap-2 text-xs text-ink-soft">
+              <label className="flex items-center gap-2 text-sm text-ink-soft">
                 <input
                   type="checkbox"
                   checked={laserFields.greyscale}
@@ -1877,7 +1927,7 @@ export function LightMarfilApp({
                 />
                 Escala de grises
               </label>
-              <label className="flex items-center gap-2 text-xs text-ink-soft">
+              <label className="flex items-center gap-2 text-sm text-ink-soft">
                 <input
                   type="checkbox"
                   checked={laserFields.invert}
@@ -1888,7 +1938,7 @@ export function LightMarfilApp({
                 />
                 Invertir
               </label>
-              <label className="flex items-center gap-2 text-xs text-ink-soft">
+              <label className="flex items-center gap-2 text-sm text-ink-soft">
                 <input
                   type="checkbox"
                   checked={laserFields.bidirectional}
@@ -1900,7 +1950,7 @@ export function LightMarfilApp({
                 Bidireccional
               </label>
             </div>
-            <label className="flex flex-col gap-1 text-xs text-ink-soft">
+            <label className="flex flex-col gap-1 text-sm text-ink-soft">
               Notas (comentario SVG)
               <input
                 type="text"
@@ -1912,17 +1962,18 @@ export function LightMarfilApp({
             </label>
           </div>
         ) : null}
-        <p className="text-xs text-ink-soft">
+        <p className="text-sm text-ink-soft">
           Automático: foto / tono continuo → bitmap XCS + baldosa; dibujo lineal
           B/N → vector + corte/llavero. Ancho/Alto mm salen del preset del modo
           (p. ej. baldosa 100×100). En Avanzado puedes forzar modo y parámetros
           xTool (velocidad, potencia, Stucki…).
         </p>
       </div>
+      ) : null}
 
       <div className="flex flex-wrap items-center gap-2 border-b border-line bg-paper px-3 py-2.5">
-        <p className="mr-1 text-xs font-semibold uppercase tracking-[0.12em] text-ink-soft">
-          2. Editar
+        <p className="mr-1 text-sm font-semibold uppercase tracking-[0.12em] text-ink-soft">
+          {embedded ? "Retocar" : "2. Editar"}
         </p>
         <button
           type="button"
@@ -1957,14 +2008,16 @@ export function LightMarfilApp({
         >
           Centrar
         </button>
-        <button
-          type="button"
-          disabled={!svgReady}
-          onClick={doRemoveBackground}
-          className="min-h-11 rounded-lg border border-line px-3 text-sm disabled:opacity-40"
-        >
-          Quitar fondo
-        </button>
+        {!hasPhoto ? (
+          <button
+            type="button"
+            disabled={!svgReady}
+            onClick={doRemoveBackground}
+            className="min-h-11 rounded-lg border border-line px-3 text-sm disabled:opacity-40"
+          >
+            Borrar la pieza más grande
+          </button>
+        ) : null}
         <button
           type="button"
           disabled={!hasSel}
@@ -2019,7 +2072,7 @@ export function LightMarfilApp({
             }
             requestAnimationFrame(() => refreshSelBox());
           }}
-          className="min-h-11 rounded-lg border border-line px-3 text-xs disabled:opacity-40"
+          className="min-h-11 rounded-lg border border-line px-3 text-sm disabled:opacity-40"
           title="Vista 100%"
         >
           {Math.round(viewZoom * 100)}%
@@ -2056,30 +2109,35 @@ export function LightMarfilApp({
         >
           Rehacer
         </button>
-        <button
-          type="button"
-          disabled={!svgReady}
-          onClick={downloadSvg}
-          className="min-h-11 rounded-lg bg-moss px-4 text-sm font-medium text-paper disabled:opacity-40"
-        >
-          Descargar SVG
-        </button>
-        <button
-          type="button"
-          disabled={!svgReady}
-          onClick={downloadDxf}
-          className="min-h-11 rounded-lg bg-wood-deep px-4 text-sm font-medium text-paper disabled:opacity-40"
-        >
-          Descargar DXF
-        </button>
-        <span className="text-xs text-ink-soft">
-          {pieceCount ? `${pieceCount} piezas` : ""}
+        {!embedded ? (
+          <>
+            <button
+              type="button"
+              disabled={!svgReady}
+              onClick={downloadSvg}
+              className="min-h-11 rounded-lg bg-moss px-4 text-sm font-medium text-paper disabled:opacity-40"
+            >
+              Descargar SVG
+            </button>
+            <button
+              type="button"
+              disabled={!svgReady || !hasVectors}
+              onClick={downloadDxf}
+              title={!hasVectors ? "El DXF solo sirve para dibujos y cortes" : undefined}
+              className="min-h-11 rounded-lg bg-ink px-4 text-sm font-medium text-paper disabled:opacity-40"
+            >
+              Descargar DXF
+            </button>
+          </>
+        ) : null}
+        <span className="text-sm text-ink-soft">
+          {pieceCount ? plural(pieceCount, "pieza", "piezas") : ""}
           {fileName ? ` · ${fileName}` : ""}
         </span>
       </div>
 
       <div className="flex min-h-[4.75rem] flex-wrap items-end gap-2 border-b border-line bg-paper px-3 py-2">
-        <p className="w-full text-xs text-ink-soft">
+        <p className="w-full text-sm text-ink-soft">
           {hasSel
             ? singleSel
               ? "Arrastra para mover · cuadrados = escalar (Shift = proporcional) · X/Y en mm · Escala/° relativos"
@@ -2138,7 +2196,7 @@ export function LightMarfilApp({
 
       <div
         ref={stageRef}
-        className="relative min-h-[75vh] overflow-auto bg-[linear-gradient(45deg,#ece8e0_25%,transparent_25%),linear-gradient(-45deg,#ece8e0_25%,transparent_25%),linear-gradient(45deg,transparent_75%,#ece8e0_75%),linear-gradient(-45deg,transparent_75%,#ece8e0_75%)] bg-[length:16px_16px] bg-[position:0_0,0_8px,8px_-8px,-8px_0] p-4 sm:p-8"
+        className={`relative ${embedded ? "min-h-[60vh]" : "min-h-[75vh]"} overflow-auto bg-[linear-gradient(45deg,#ece8e0_25%,transparent_25%),linear-gradient(-45deg,#ece8e0_25%,transparent_25%),linear-gradient(45deg,transparent_75%,#ece8e0_75%),linear-gradient(-45deg,transparent_75%,#ece8e0_75%)] bg-[length:16px_16px] bg-[position:0_0,0_8px,8px_-8px,-8px_0] p-4 sm:p-8`}
       >
         <div
           className="mx-auto"
@@ -2147,12 +2205,12 @@ export function LightMarfilApp({
             maxWidth: `${Math.max(240, 1100 * viewZoom)}px`,
           }}
         >
-          <div className="mb-1 flex justify-between text-xs text-ink-soft">
+          <div className="mb-1 flex justify-between text-sm text-ink-soft">
             <span>
               Lienzo {widthMm} × {heightMm} mm
             </span>
             <span>
-              Vista {Math.round(viewZoom * 100)}% · Ctrl+rueda = zoom
+              Vista {Math.round(viewZoom * 100)}%<span className="hidden [@media(pointer:fine)]:inline"> · Ctrl+rueda = zoom</span>
             </span>
           </div>
           <div
@@ -2182,7 +2240,7 @@ export function LightMarfilApp({
                     data-lm-handle={corner}
                     aria-label={`Escalar ${corner}`}
                     onPointerDown={(ev) => startHandleDrag(ev, corner)}
-                    className="absolute z-50 h-5 w-5 border-2 border-ink bg-[#e67e22] shadow-md touch-manipulation sm:h-4 sm:w-4"
+                    className="absolute z-50 h-7 w-7 border-2 border-ink bg-[#e67e22] shadow-md touch-manipulation before:absolute before:-inset-2 before:content-['']"
                     style={{
                       ...style,
                       cursor:
@@ -2210,7 +2268,7 @@ export function LightMarfilApp({
         {!svgReady ? (
           <p className="pointer-events-none absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-ink-soft">
             Sube una imagen. Se vectoriza el dibujo completo (bolas y detalles
-            incluidos). Desagrupar no cambia el dibujo; prepara ojos clicables (Delete).
+            incluidos). Desagrupar no cambia el dibujo; separa piezas que luego puedes borrar con Supr.
           </p>
         ) : null}
       </div>
@@ -2241,7 +2299,7 @@ function MmField({
   }
 
   return (
-    <label className="flex flex-col gap-1 text-xs text-ink-soft">
+    <label className="flex flex-col gap-1 text-sm text-ink-soft">
       {label}
       <input
         type="number"
@@ -2293,7 +2351,7 @@ function NumField({
   }, [value]);
 
   return (
-    <label className="flex flex-col gap-1 text-xs text-ink-soft">
+    <label className="flex flex-col gap-1 text-sm text-ink-soft">
       {label}
       <input
         type="number"

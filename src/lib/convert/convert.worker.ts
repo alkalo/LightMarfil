@@ -1,32 +1,38 @@
 /// <reference lib="webworker" />
-import { convertImage, type LightMarfilImportImageResult } from "./convert-image";
+import { loadImage, renderJob } from "./job";
+import type { WorkerRequest, WorkerResponse } from "./job-types";
 
-export type ConvertRequest = {
-  id: number;
-  file: File;
-  fields: Array<[string, string]>;
-};
+const scope = self as unknown as DedicatedWorkerGlobalScope;
 
-export type ConvertResponse = {
-  id: number;
-  result: LightMarfilImportImageResult;
-};
-
-self.onmessage = async (event: MessageEvent<ConvertRequest>) => {
-  const { id, file, fields } = event.data;
-  let result: LightMarfilImportImageResult;
-  try {
-    const fd = new FormData();
-    for (const [k, v] of fields) fd.append(k, v);
-    fd.set("file", file);
-    result = await convertImage(fd);
-  } catch (error) {
-    console.error("LightMarfil convert", error);
-    result = {
-      ok: false,
-      error: error instanceof Error ? error.message : "No se pudo convertir la imagen a SVG.",
-    };
+scope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
+  const req = event.data;
+  let response: WorkerResponse;
+  if (req.type === "load") {
+    try {
+      response = { id: req.id, type: "load", result: await loadImage(req.file, req.name) };
+    } catch (error) {
+      console.error("LightMarfil load", error);
+      response = {
+        id: req.id,
+        type: "load",
+        result: { ok: false, error: "No hemos podido abrir esta foto. Prueba con una foto .jpg o .png." },
+      };
+    }
+  } else {
+    try {
+      response = { id: req.id, type: "render", result: await renderJob(req.options, req.presets) };
+    } catch (error) {
+      console.error("LightMarfil render", error);
+      response = {
+        id: req.id,
+        type: "render",
+        result: {
+          ok: false,
+          error: "No se ha podido preparar el archivo. Prueba con otra foto o recarga la página.",
+        },
+      };
+    }
   }
-  const response: ConvertResponse = { id, result };
-  (self as unknown as DedicatedWorkerGlobalScope).postMessage(response);
+  const transfer: Transferable[] = [];
+  scope.postMessage(response, transfer);
 };
